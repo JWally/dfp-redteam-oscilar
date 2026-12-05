@@ -1,167 +1,148 @@
 # Oscilar (zqp) Device-Intelligence SDK — Client-Side Red Team
 
-**Executive write-up · 2026-10-25 · authorized, own-stack only · no customer /
-prod traffic touched**
+Oscilar's client SDK encrypts a 43–48-module device fingerprint with a **hand-rolled ChaCha20** whose key falls out of a **single beacon** — the first 64 keystream bytes are the raw cipher state, so `plaintext[0:64] XOR ciphertext[0:64]` hands you `"expand 32-byte k" ‖ key ‖ counter ‖ nonce`. The kicker: that key is **identical in prod and sandbox**, the plaintext sits readable in exported WASM memory before encryption, and there's **no client-side lie detection** — yet the server-issued per-page `tid`/`rids` nonce design is genuinely the best anti-replay pattern in the category. Best binding, worst cipher, same SDK.
 
-> **One line:** Oscilar's client SDK ships a very broad device fingerprint
-> encrypted with a **hand-rolled ChaCha20** whose key is **recoverable from a
-> single beacon** (the first 64 keystream bytes are the raw state) and is
-> **shared across prod and sandbox**. The plaintext payload is fully readable
-> in WASM memory before encryption, there is **no client-side lie/anomaly
-> detection**, and a clean-vs-tampered sandbox differential returned the same
-> device id — the real verdict logic lives server-side.
+**Executive write-up · 2026-10-25 · authorized, own-stack only · no customer / prod traffic touched**
 
 ---
 
-## What we accomplished
+## At a Glance
 
-1. **Mapped the deployment.** Two-stage per-tenant loader (`zqp.oscilar.com`
-   prod / `zqp-sand.oscilar.com` sandbox) with dynamic, server-issued
-   `tid`/`rids` per page load; tenant paths `8ec9te11` (prod) and `hwtsyp5h`
-   (sandbox).
-2. **Read the plaintext payload.** The 266–325 KB AssemblyScript/WASM engine
-   **exports its memory**, and the SDK builds the full fingerprint as a plain
-   object `A` before encrypting it. Hooking the encrypt boundary yields the
-   readable payload — **43–48 modules**: `JSTime`, `JSScreen`, `JSUserAgent`,
-   `JSFonts`, `JSCanvasHash`, `JSEmoji`, `JSMathFingerprint`, `JSWebGL`,
-   `JSBattery`, `JSIncognito`, `JSPlaywright`, `JSSeleniumProperties`,
-   `JSLoadTiming`, `JSWebRTC`, `JSDeviceIdPersistence`, … (see the visual
-   demo / `oscilar-visual.mjs`).
-3. **Recovered the crypto key from one beacon.** The cipher is hand-rolled
-   ChaCha20; the first 64 bytes of keystream are the **raw initial state**
-   (`"expand 32-byte k" ‖ key ‖ counter ‖ nonce`). XOR the first 64 bytes of a
-   captured ciphertext with the (public, in-memory) plaintext header → key.
-   ```
-   KEY = 7f000000 7f000000 7f000000 ff000000 fe000000 7f000000 ff000000 ff000000
-   ```
-   **Identical in the prod and sandbox tenants** — looks like a fixed/global
-   (test) key. Nonce is low-entropy.
-4. **Proved the payload is spoofable with no client-side tell.** No lie/anomaly
-   flag is emitted for obvious contradictions (Safari UA on Linux, etc.), and a
-   clean-vs-tampered differential against the sandbox (screen 2560×1440,
-   UA→Win32 Chrome, `webdriver→false`) returned **200 / 5 beaconIDs / the same
-   `d`** — `d` is a device-identity signal, **not a risk verdict**.
+| | |
+|---|---|
+| **Read** | 🟡 Plaintext readable in exported WASM memory (msgpack-like `d9 df ff`); `JSON.stringify` only ever sees the encrypted envelope |
+| **Tamper** | 🟡 Clean-vs-tampered sandbox differential accepted the mutation — no client-side `lie`/`anomaly` flag emitted |
+| **Mint** | 🟡 `deviceID`/session forgeable in principle; sandbox `d` stayed identical only because we didn't touch it |
+| **Verdict** | ⚪ Not assessed — local receiver + small sandbox differential only; `d` is a device-identity signal, not a risk score |
+| **Proof model** | Per-tenant loader issues fresh `tid`/`rids` per page load; SDK encrypts a 43–48-module binary fingerprint with hand-rolled ChaCha20 in WASM |
+| **Reviewed grade** | 7 |
+| **Scope** | Public client assets only; telemetry POSTs fulfilled locally except the sandbox differential; no customer origin touched |
+| **Atlas** | [dfp-redteam-index](https://github.com/JWally/dfp-redteam-index) · [Ecommerce Fraud & Risk dossier](https://github.com/JWally/dfp-redteam-index/blob/main/dossiers/03-ecommerce-fraud-and-risk.md) · [Integration & API Shapes](https://github.com/JWally/dfp-redteam-index/blob/main/guides/INTEGRATION_AND_API_SHAPES.md) · [Quirks & Novelties](https://github.com/JWally/dfp-redteam-index/blob/main/guides/QUIRKS_AND_NOVELTIES.md) · [Proof Models & Crypto](https://github.com/JWally/dfp-redteam-index/blob/main/guides/PROOF_MODELS_AND_CRYPTO.md) |
 
-## How we did it (methodology)
+---
 
-- **Runtime instrumentation (Playwright):** hooked `fetch`/`XHR`/`sendBeacon`,
-  `WebAssembly.instantiate`, `SubtleCrypto`, `JSON`, `btoa/atob`, canvas/WebGL,
-  workers, storage, events — capturing the SDK's full native surface.
-- **In-flight bundle patching:** at the encrypt call site
-  (`Q["encode"](A)` → `g(bytes, key)`), injected a read-only capture of the SDK's
-  own payload object `A` (JSON), the encoded bytes, and the ciphertext.
-- **WASM memory dumps:** located the serialized payload (magic `d9dfff`,
-  msgpackr packed-structures) and used the plaintext header for the key
-  recovery (`oscilar-chacha-poc.mjs`).
-- **Differential (clean vs tamper):** mutated `A.JSScreen`/`A.JSUserAgent`/
-  `A.JSTime` client-side, shipped both, compared sandbox responses
-  (`oscilar-oracle.mjs`, `oscilar-tamper.mjs`).
+## How It Works & Integrates
 
-## What it proves
+Two-stage per-tenant loader:
 
-- The client SDK gives a determined actor **everything needed to read and
-  rewrite its own telemetry**: plaintext readable in WASM memory, a recoverable
-  (and shared) key, and no client-side lie detection.
-- **One beacon = one key recovery**, and the key is reusable across beacons and
-  shared between prod and sandbox — so cross-session/tenant traffic can be
-  decrypted with the recovered key.
-- The server-issued per-page `tid`/`rids` is a genuinely good **anti-replay /
-  binding** design — but it does not stop a client that simply lies about `A`.
+- `GET zqp.oscilar.com/<tenant>/loader.js` (prod) / `zqp-sand.oscilar.com/<tenant>/loader.js` (sandbox).
+- The loader is **dynamic** (`cache-control: no-cache, no-store, must-revalidate`). Three fetches produced three different `tid`s, three `rids` sets, and different `c` config hashes, with `bid`/`did`/`v` constant — a genuine server-issued per-page-load nonce.
+- Observed tenants: prod `8ec9te11` (v8.1.3, 570 KB bundle, 266,886-byte WASM) and sandbox `hwtsyp5h` (v8.2.2, 671 KB bundle, 324,982-byte WASM).
 
-## How this could be (ab)used
+The SDK is a thin obfuscated JS shell over an **AssemblyScript/WASM** engine. No `crypto.subtle`, no `TextEncoder`/`TextDecoder` calls — collection, marshalling, compression, and encryption all live inside WASM. The encoder, once the string decoders were exposed:
 
-Defensive framing:
+```js
+const Q = new Oc();                     // binary encoder (msgpack-like)
+let g = await iQ("_AEZNb");             // WASM encrypt export
+return btoa(g(Q.encode(A), B));         // B = per-beacon 8-byte value
+envelope = { beaconID: B, data: A }
+```
 
-1. **Fingerprint rewriting** — forge screen/UA/webdriver/font/canvas hashes so
-   the device reputation no longer matches.
-2. **Device-identity minting** — forge `deviceID`/session to fragment
-   device-history correlation (the sandbox `d` stayed identical only because we
-   didn't touch it — an attacker would).
-3. **Telemetry decryption** — with the recovered shared key, decrypt captured
-   beacons (prod or sandbox) to build a ground-truth model of what signals map
-   to what verdicts.
-4. **Lie amplification** — because there's no client-side consistency engine,
-   ship self-contradictory signals (Safari UA + Linux platform) without a flag,
-   polluting the server's learning signal.
+Transport is `POST ./telemetry` with `Content-Type: application/json`; a `sessionStorage` buffer (`__oscBuffer`) holds pending beacons. The wire envelope is `{beaconID, data}` — `beaconID` is 88 base64 chars with a stable 64-char prefix and a per-beacon 24-char suffix (encrypted device/session token + per-beacon nonce/tag); `data` is ~22 KB base64.
 
-### The durable boundary
+**What the backend exposes vs. withholds:** the loader hands out `tid`/`rids`/`c` per page load and accepts a `{beaconID, data}` beacon. It does **not** expose a scoring endpoint, a verdict, or any client-visible risk signal. `docs.oscilar.com` is password-protected with no self-service signup — everything here came from the public SDK and public URL-scan indexes.
 
-- **Server-side is where the real logic lives** — verdict/mismatch checks,
-  device-history correlation, velocity, and TLS/JA3/IP/header consistency
-  against the claimed payload.
-- Bind each beacon to **server-issued state** (`tid`/`rids` — already present,
-  good), and **never trust the client's `A`** as ground truth.
-- A shared, fixed key is a real weakness; per-session server-negotiated keys
-  would raise the cost.
+---
 
-## Honesty / scope notes
+## How We Took It Apart
 
-- Authorized, own-stack only. Telemetry to Oscilar was **fulfilled locally**
-  except the small clean-vs-tamper sandbox differential; no customer/prod
-  traffic touched.
-- The recovered key is the **public bundle's key** — it's real, but it's the
-  vendor's shipped key, not a compromise of a server. We did **not** obtain or
-  forge a risk verdict; `d` is a device identity signal.
-- `docs.oscilar.com` is password-protected and there's no self-service signup —
-  this was all from the public SDK + public URL-scan indexes.
+- **Runtime instrumentation (Playwright):** hooked `fetch`/`XHR`/`sendBeacon`, `WebAssembly.instantiate`, `SubtleCrypto`, `JSON`, `btoa/atob`, canvas/WebGL, workers, storage, and events to capture the SDK's full native surface.
+- **String-decoder exposure:** exposed the SDK's string decoders and substituted **1,161 calls** to reveal the transport/glue.
+- **In-flight bundle patching:** at the encrypt call site (`Q["encode"](A)` → `g(bytes, key)`), injected a read-only capture of the SDK's own payload object `A` (JSON), the encoded bytes, and the ciphertext.
+- **WASM memory dumps:** hooked `WebAssembly.instantiate` to capture the module and its **exported memory**; the plaintext payload as msgpack-like `d9 df ff` structure is readable there.
+- **Name-section read:** not stripped — `encryptPayload, gcmEncrypt, gcmDecrypt, chacha20Block, poly1305Mac, computeHMAC, hashSHA1/256/512, hashMD5, pbkdf2Rounds, deriveKey, stretchKey, expandKey, generateNonce, lz4Compress/Decompress, marshalBinary/unmarshalBinary, encodeBase64/decodeBase64, compressBlock`.
+- **Cipher capture:** wrapped the WASM encrypt export to capture `(plaintext, keyArg, ciphertext)` triples. The **first 64 bytes of the keystream are the raw ChaCha20 initial state**:
 
-## See it live — screenshot of the full payload
+```
+plaintext[0:64] XOR ciphertext[0:64]
+  = "expand 32-byte k" || key || counter || nonce
+```
+
+Recovered:
+
+```
+key     = 7f000000 7f000000 7f000000 ff000000 fe000000 7f000000 ff000000 ff000000
+counter = 0
+nonce   = 00000000 7f000000 7f000000
+```
+
+- **Prod == sandbox:** all three prod beacons recover the same key; the prod tenant `8ec9te11` and sandbox tenant `hwtsyp5h` share it. Looks like a fixed/global (test) key, not a per-tenant secret. Nonce is low-entropy (`0x00`/`0x7f`, one word varies).
+- **Differential (clean vs tamper):** mutated `A.JSScreen`/`A.JSUserAgent`/`A.JSTime` client-side, shipped both, compared sandbox responses.
+
+**What stayed opaque:** the full plaintext from ciphertext alone. Block 0 at offset 64 matches `ChaCha20(key, nonce, 0)`, but offsets 128+ do **not** match counters 0–20,000 — the implementation is custom/buggy beyond the first block. It never mattered: the plaintext is also in the exported WASM memory, so the exercise never needed to break past block 0.
+
+---
+
+## Signals, Tells & Live Behavior
+
+Top-level envelope: `transactionID, tabID, sessionID, deviceID, version`.
+
+43 signal modules (sandbox; prod omits the final six):
+
+```
+JSTime JSScreen JSKeyboard JSMouse JSTouch JSUserAgent JSFonts JSCanvasHash
+JSClipboard JSSDK JSWebGL JSBattery JSAdblockDetector JSConsole JSIncognito
+JSBrowserPlugins JSWebRTC JSLocation JSRealm JSUserJourney JSEmoji JSAudio
+JSHardwareConcurrency JSSeleniumProperties JSCSSMediaQueries JSPlaywright
+JSFontMetrics JSMathFingerprint JSSpeechVoices JSBrowserExtensions
+JSBrowserFeatures JSDRM JSWebGPU JSClientRects JSMediaCodecs JSExtendedFonts
+JSDeviceIdPersistence JSRuntimeDomain JSVideo JSBrowserFeaturesV2
+JSLoadTiming JSRequestSample JSWebLocks
+```
+
+Notable per-module signals (from live WASM memory):
+
+- **JSUserAgent:** full UA + `uaData` (brands, platform, bitness, wow64, fullVersionList) + **`webdriver`** + `isBrave`. Live values: `HeadlessChrome/148.0.7778.96`, `Linux x86_64`, `Google Inc.`.
+- **JSFonts / JSExtendedFonts:** 419 + 111 font-availability checks; **JSFontMetrics:** `serifHash`/`sansSerifHash`/`monospaceHash`/`cursorWidthsHash`/`numFontsMeasured`.
+- **JSCanvasHash / JSWebGL:** `contextName`, `contextNativeFns`, `dataURLSubstr`, `enhancedRenderHash`, `shaderPrecisionHash`, unmasked vendor/renderer, all `max*` limits.
+- **JSAudio:** `audioContextHash`/`oscillatorHash`/`analyserHash`/`destinationHash`/`audioBufferHash` + codecs.
+- **JSKeyboard / JSMouse / JSTouch:** trust + timing + coalescing (`isTrusted`, `movesSince`, `numSimulatedMoveEvents`, `numUntrustedMoveEvents`, `numFutureStampedEvents`, `maxCoalescedEvents`).
+- **JSConsole:** `open`, `propsHash`, **`cdpDetected`**. **JSIncognito:** `serviceWorker`, `webkitTemporaryStorage`, `indexedDB`, **`opfsIncognitoDetected`**.
+- **JSWebRTC:** `publicIP` (`107.210.133.127` observed), `candidateType` (`srflx`).
+- **JSUserJourney:** per-page `entryTime`/`exitTime`/`timeSpent`/`navigationType`.
+
+**The tell that isn't there:** the SDK does **not** check for navigator lies. Obvious Safari-UA / Linux-platform contradictions are recorded and shipped with **no `lie`/`anomaly` flag**. `*Hash` fields are plain 32-bit signal hashes (plus one SHA-384-looking digest), not keyed MACs.
+
+**Live same-bots matrix (sandbox differential):** screen `2560×1440`, UA→Win32 Chrome, `webdriver→false` → `/telemetry` → **200 / 5 beaconIDs / same `d`**. `d` is a device-identity signal, not a risk verdict.
+
+---
+
+## Quirks & Novelties
+
+- **Server-issued per-page nonce design** (`tid` + 5 `rids`) is the strongest part of the stack and genuinely unusual in this category — it gives the server a handle to reject beacons whose `tid`/`rids` were not issued to that browser fetch, or whose origin/IP/UA don't match.
+- **Static engine + dynamic config:** `index.min.js` is cached for a year; per-request decisions ride in the loader.
+- **Hidden-iframe pristine realm:** `newRealm` creates a hidden iframe with `sandbox="allow-same-origin allow-scripts"` and a nested `javascript:` iframe, then runs callbacks in that fresh realm. Enabled by `nr` — sandbox `nr:true`, prod `nr:false`. Same family as Argus's pristine iframe.
+- **OPFS flush-timing incognito probe:** a tiny blob worker runs `createSyncAccessHandle()` → write/flush → measures `<0.1 ms` → `opfsIncognitoDetected`. That's a VM/incognito/remote-FS tell, not a fingerprint collector.
+- **Deep browser-internals coverage** (`opfsIncognitoDetected`, `cdpDetected`, `JSRequestSample`, `JSWebLocks`) — a broad probe set relative to Forter/SEON.
+- **AssemblyScript runtime markers** (`__new`, `__pin`, `__unpin`, `__collect`, `__rtti_base`) are unmistakable, and the **name section is not stripped** — the crypto/compression pipeline is legible from the binary.
+- **`beaconID` structure:** 88 base64 chars, stable 64-char prefix + per-beacon 24-char suffix — consistent with an encrypted device/session token plus a per-beacon nonce/tag.
+
+---
+
+## Strengths, Weaknesses & Builder Takeaway
+
+**Copy:**
+- The per-tenant dynamic loader issuing server-issued `tid`/`rids` per page load. That is exactly the pattern every sensor in this category should adopt.
+- Deep, cheap browser-internals probes (OPFS timing, CDP detection, Web Locks) that cost little and catch a lot.
+
+**Avoid:**
+- Any hand-rolled crypto in WASM — especially ChaCha20 where block 0 leaks the initial state. If you must use crypto in WASM, use WebCrypto or a vetted library with a **server-negotiated key**.
+- A fixed shared key across prod and sandbox — looks like a global test key, not per-tenant.
+- Exported WASM memory containing the plaintext — trivially readable from any page script that hooks `WebAssembly.instantiate`.
+- Shipping self-contradictory signals with no client-side consistency engine — it pollutes the server's learning signal.
+- Unkeyed `*Hash` fields — they don't authenticate anything.
+
+**The durable boundary:** server-side is where the real logic lives — verdict/mismatch checks, device-history correlation, velocity, and TLS/JA3/IP/header consistency against the claimed payload. Bind each beacon to server-issued state (`tid`/`rids` — already present, good), and **never trust the client's `A`** as ground truth.
+
+---
+
+## Demo, Artifacts & Files
 
 ![Oscilar — readable pre-encryption payload + ChaCha20 key + tamper diff (full page)](screenshots/oscillar-full-payload.png)
 
 *Full-page capture of `scripts/oscilar-visual.mjs` (visible-browser demo): the complete readable payload (48 modules, every field and list item) captured pre-encryption from the SDK's own object, with the ChaCha20 key panel, client-side tamper diff, and sandbox-oracle section below. Full page is ~23,000px tall (includes the 419-item font list).*
 
-## What each module means
-
-| Module | Collects |
-|---|---|
-| **Envelope** | |
-| `transactionID` / `tabID` / `sessionID` / `deviceID` / `version` | Per-session IDs + SDK version (`8.2.2`) |
-| **Identity & time** | |
-| `JSTime` | timezone (offset+string), `ts`, `timeString`, `computedTime`, `timeOnPage`, `timeSincePageLoad`, `timeOrigin` |
-| `JSLocation` | href/string, documentURI/URL/baseURI, performance/navigation/entries/anchor URLs |
-| `JSUserJourney` | pageVisits / focusEvents / visibilityStates with per-page path, title, entry/exit, timeSpent |
-| `JSRealm`, `JSRuntimeDomain` | realm detection; devtools preview-getter + `debuggerActive` (debugger attach probe) |
-| **Device surface** | |
-| `JSScreen` | width/height, screen/avail, colorDepth, DPR, outerWidth/Height, `visualViewportScale`, isExtended |
-| `JSUserAgent` | full UA + `app*`/`platform`/`vendor` flags + `uaData` (brands, platform, bitness, wow64, fullVersionList) + `webdriver` ⚠️ + `isBrave` |
-| `JSFonts` / `JSExtendedFonts` | 419 + 111 font-availability checks |
-| `JSFontMetrics` | serif/sans/mono/cursor-width metrics hashes |
-| `JSCanvasHash` | canvas `stringHash` + `dataURLSubstr` |
-| `JSWebGL` | vendor/renderer, extensions, all `max*` limits, `unmaskedRenderer/Vendor`, `enhancedRenderHash`, `shaderPrecisionHash` |
-| `JSWebGPU` | adapter info (headless: `error=no_adapter`) |
-| `JSAudio` | AudioContext/oscillator/analyser/buffer hashes + supported codecs |
-| `JSEmoji` | 15 emoji-rendering hashes (OS icon-set fingerprint: melting face, fox, family, flags…) |
-| `JSMathFingerprint` | math hash + 12/28 result strings + nanBehavior + **wasm-vs-JS** engine check |
-| `JSClientRects` | rect/text/emoji/svg/multi-line hashes |
-| `JSMediaCodecs` | video/audio codec support hashes |
-| `JSDRM` | Widevine/clearkey support, robustness, hardware-secure flag |
-| `JSBrowserPlugins` | plugins count + names + mimeTypes |
-| `JSBattery` | charging state, level |
-| **Behavioral** | |
-| `JSKeyboard` / `JSMouse` / `JSTouch` | event streams: trust, timing, coalesced/future-stamped events, moves/distance/direction, pointer pressure/tilt/twist |
-| `JSClipboard` | clipboard-event logs |
-| `JSHardwareConcurrency` | worker-timing CPU-core estimation |
-| **Bot / tamper detection** | |
-| `JSPlaywright` / `JSSeleniumProperties` | playwright / selenium global+document property probes ⚠️ |
-| `JSIncognito` | serviceWorker, webkitTemporaryStorage, indexedDB, **opfs incognito detection** |
-| `JSConsole` | devtools console open/props hash/`cdpDetected` |
-| `JSAdblockDetector` | ad-block DOM blockers + network-blocked URL probes |
-| `JSBrowserExtensions` | extension detection: global vars, DOM artifacts, CSS injections, overlay flags |
-| `JSWebLocks` | Web Locks API probe (automation correlation) |
-| `JSWebRTC` | **`publicIP`** + candidateType (`srflx`) via STUN |
-| **Environment / misc** | |
-| `JSCSSMediaQueries` | prefers-* / color-gamut / pointer / hover / contrast |
-| `JSSpeechVoices` | speech-synthesis voice count + hashes |
-| `JSBrowserFeatures` / `JSBrowserFeaturesV2` | feature presence lists + digest (`esv/k/r/total/digest` — SHA-384-ish) |
-| `JSRequestSample` / `JSLoadTiming` | resource/navigation API samples; full SDK load-timing waterfall (`beaconStatus: 200`) |
-| `JSDeviceIdPersistence` | localStorage/indexedDB/cache/opfs/webSQL persistence signature + `signature`/`firstSeen` |
-| `JSVideo` | autoplay policy, decode results, `rvfc` support |
-| `JSSDK` | `cUserID` / `cSessionID` |
-
-⚠️ = bot/automation tells (`webdriver`, Playwright/Selenium probes, debugger attach, CDP detection) — exactly what a client-side actor can rewrite before encryption, since there is no client-side lie/anomaly flag.
-
-## Repo layout & quick run
+### Repo layout & quick run
 
 ```
 OSCILAR_WRITEUP_2026_10_25.md     consolidated writeup + interview framing
@@ -179,3 +160,19 @@ node scripts/oscilar-visual.mjs    # visible-browser demo (close window to exit)
 node scripts/oscilar-chacha-poc.mjs --beacon /tmp/opencode/osc/osc-telemetry-0.json \
      --memory /tmp/opencode/osc/osc-prod-memory.bin
 ```
+
+### Writeups in this repo
+
+- [`OSCILAR_WRITEUP_2026_10_25.md`](OSCILAR_WRITEUP_2026_10_25.md) — consolidated writeup + interview framing
+- [`OSCILAR_RECON_2026_10_25.md`](OSCILAR_RECON_2026_10_25.md) — recon pass
+- [`OSCILAR_DEEP_2026_10_25.md`](OSCILAR_DEEP_2026_10_25.md) — deep dive (public sandbox build 8.2.2)
+- [`OSCILAR_CRYPTO_DEEP_2026_10_25.md`](OSCILAR_CRYPTO_DEEP_2026_10_25.md) — crypto deep dive (prod + sandbox)
+- [`OSCILAR_README_2026_10_25.pdf`](OSCILAR_README_2026_10_25.pdf) — PDF export of this writeup
+
+### Honesty / scope notes
+
+- Authorized, own-stack only. Telemetry to Oscilar was **fulfilled locally** except the small clean-vs-tamper sandbox differential; no customer/prod traffic touched.
+- The recovered key is the **public bundle's key** — it's real, but it's the vendor's shipped key, not a compromise of a server. We did **not** obtain or forge a risk verdict; `d` is a device identity signal.
+- The key-recovery result is from two tenants (one prod, one sandbox); a broader tenant sample was not taken, so "global fixed key" is the likely — not proven — interpretation.
+- WASM name section made the internals legible; a stripped production build would have hidden the export names, though the memory-reading path would still work.
+- `docs.oscilar.com` is password-protected and there's no self-service signup — this was all from the public SDK + public URL-scan indexes.
