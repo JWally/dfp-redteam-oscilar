@@ -238,3 +238,4 @@ node scripts/oscilar-chacha-poc.mjs --beacon /tmp/opencode/osc/osc-telemetry-0.j
 - The key-recovery result is from two tenants (one prod, one sandbox); a broader tenant sample was not taken, so "global fixed key" is the likely — not proven — interpretation.
 - WASM name section made the internals legible; a stripped production build would have hidden the export names, though the memory-reading path would still work.
 - `docs.oscilar.com` is password-protected and there's no self-service signup — this was all from the public SDK + public URL-scan indexes.
+- **Deep static RE companion (2026-12-05):** [`DEEP_STATIC_RE_2026_12_05.md`](DEEP_STATIC_RE_2026_12_05.md)
